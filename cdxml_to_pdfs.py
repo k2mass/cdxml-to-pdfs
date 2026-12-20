@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-cdxml_to_pdfs.py  -  Export every structure / group of a ChemDraw CDXML file to its own PDF.
+cdxml_to_pdfs.py  -  Export every structure / group of a ChemDraw CDXML file to its own
+                     PDF, PNG and/or EPS file.
+
+Output formats (-f / --format)
+------------------------------
+* pdf  (default)  vector PDF
+* png             600 dpi, transparent background (fixed, not configurable)
+* eps             vector EPS
+* all             all three
+Every format goes into its own folder next to the input (or inside -o DIR):
+    <name>_pdf/   <name>_png/   <name>_eps/
 
 What it does
 ------------
@@ -24,6 +34,10 @@ Two output backends
    widths, double bonds, arrows ...).
    If your ChemDraw version cannot save PDF directly, it saves EMF and
    converts it to PDF with Inkscape (if installed).
+   PNG: the ChemDraw PDF is rasterised at 600 dpi with pypdfium2 on a
+   transparent background.
+   EPS: ChemDraw saves EPS directly; if it cannot, the ChemDraw PDF is
+   converted to EPS with Inkscape.
 
 2) python  (runs anywhere, no ChemDraw needed)
    Built-in renderer (pycairo). Uses the coordinates, fonts (e.g. Roboto),
@@ -36,16 +50,18 @@ auto (default): on Windows tries ChemDraw first, falls back to python.
 
 Usage
 -----
-    python cdxml_to_pdfs.py drawing.cdxml
-    python cdxml_to_pdfs.py drawing.cdxml -o output_folder --backend chemdraw
+    python cdxml_to_pdfs.py drawing.cdxml                   (PDF -> drawing_pdf/)
+    python cdxml_to_pdfs.py drawing.cdxml -f png            (PNG -> drawing_png/)
+    python cdxml_to_pdfs.py drawing.cdxml -f all            (drawing_pdf/, drawing_png/, drawing_eps/)
+    python cdxml_to_pdfs.py drawing.cdxml -f eps -o output_folder --backend chemdraw
     python cdxml_to_pdfs.py drawing.cdxml --backend python --include-loose
     python cdxml_to_pdfs.py drawing.cdxml --keep-cdxml     (also keeps the per-piece .cdxml files)
     python cdxml_to_pdfs.py --diag                          (environment check)
 
 Installation (Anaconda Prompt):
-    pip install pycairo pywin32 pypdf pypdfium2
-(pywin32 is only needed for the chemdraw backend, pypdf + pypdfium2 only for
- automatically cropping the PDFs saved by ChemDraw.)
+    pip install pycairo pywin32 pypdf pypdfium2 pillow
+(pywin32 is only needed for the chemdraw backend; pypdf + pypdfium2 + pillow for
+ cropping the PDFs saved by ChemDraw and for making PNGs from them.)
 """
 
 import argparse
@@ -131,8 +147,11 @@ def safe_name(s):
 # ----------------------------------------------------------------------------
 
 SKIP_TAGS = {'scheme', 'step', 'objecttag', 'chemicalproperty', 'annotation',
-             'geometry', 'constraint', 'border', 'splitter', 'templategrid'}
+             'geometry', 'constraint', 'border', 'splitter', 'templategrid',
+             'bracketedgroup'}   # bracketedgroup: metadata only (which atoms a bracket encloses)
 UNIT_TAGS = {'group', 'fragment', 'altgroup'}
+FORMATS = ('pdf', 'png', 'eps')
+PNG_DPI = 600          # fixed resolution of the PNG output (transparent background)
 CHARGE_TEXT_RE = re.compile(r'^\s*[0-9]*\s*[+\-\u2212\u2013\u2022\u00b7\u2295\u2296\u2219]+\s*[0-9]*\s*$|^\s*[nmxyz]\s*$')
 
 
@@ -278,6 +297,71 @@ def _is_pdf(path):
         return False
 
 
+def _is_eps(path):
+    """Plain EPS (%!PS) or DOS EPS binary (with TIFF/WMF preview)."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(4)
+        return head == b'%!PS' or head == b'\xc5\xd0\xd3\xc6'
+    except OSError:
+        return False
+
+
+def png_set_dpi(path, dpi=None):
+    """Writes the resolution (pHYs chunk) into a PNG file, without extra packages."""
+    import struct
+    import zlib
+    dpi = dpi or PNG_DPI
+    with open(path, 'rb') as f:
+        data = f.read()
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        return False
+    ppm = int(round(dpi / 0.0254))
+    body = struct.pack('>IIB', ppm, ppm, 1)
+    phys = (struct.pack('>I', len(body)) + b'pHYs' + body
+            + struct.pack('>I', zlib.crc32(b'pHYs' + body) & 0xffffffff))
+    out = [data[:8]]
+    pos = 8
+    while pos + 8 <= len(data):
+        ln = struct.unpack('>I', data[pos:pos + 4])[0]
+        typ = data[pos + 4:pos + 8]
+        chunk = data[pos:pos + 12 + ln]
+        pos += 12 + ln
+        if typ == b'pHYs':
+            continue
+        out.append(chunk)
+        if typ == b'IHDR':
+            out.append(phys)
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(b''.join(out))
+    os.replace(tmp, path)
+    return True
+
+
+def pdf_to_png(pdf_path, png_path):
+    """Rasterises page 1 of a PDF at PNG_DPI on a transparent background
+    (pypdfium2 + pillow)."""
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(pdf_path)
+    try:
+        img = doc[0].render(scale=PNG_DPI / 72.0, fill_color=(255, 255, 255, 0)).to_pil()
+    finally:
+        doc.close()
+    if img.mode != 'RGBA':
+        img = img.convert('RGBA')
+    img.save(png_path, format='PNG', dpi=(PNG_DPI, PNG_DPI))
+    return _is_png(png_path)
+
+
+def _is_png(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read(8) == b'\x89PNG\r\n\x1a\n'
+    except OSError:
+        return False
+
+
 def find_inkscape():
     exe = shutil.which('inkscape')
     if exe:
@@ -347,7 +431,9 @@ def diagnose():
     print('OS:', platform.platform())
     try:
         import cairo
-        print('pycairo: OK', cairo.version, '| cairo lib', cairo.cairo_version_string(), '| PDF:', cairo.HAS_PDF_SURFACE)
+        print('pycairo: OK', cairo.version, '| cairo lib', cairo.cairo_version_string(),
+              '| PDF:', cairo.HAS_PDF_SURFACE, '| EPS:', cairo.HAS_PS_SURFACE,
+              '| PNG:', cairo.HAS_PNG_FUNCTIONS)
     except Exception as ex:
         print('pycairo: ERROR ->', type(ex).__name__, ex)
     try:
@@ -355,7 +441,7 @@ def diagnose():
         print('pywin32: OK')
     except Exception as ex:
         print('pywin32: ERROR ->', type(ex).__name__, ex)
-    for mod in ('pypdf', 'pypdfium2'):
+    for mod in ('pypdf', 'pypdfium2', 'PIL'):
         try:
             __import__(mod)
             print('%s: OK' % mod)
@@ -451,6 +537,36 @@ class ChemDrawCOM:
                 self.errors.append('EMF save: %s' % ex)
         else:
             self.errors.append('EMF fallback skipped: Inkscape not found')
+        return None
+
+    def to_eps(self, src_cdxml, dst_eps, pdf_path=None):
+        """1) ChemDraw saves EPS directly, 2) the ChemDraw PDF -> EPS with Inkscape."""
+        self.errors = []
+        if not getattr(self, 'eps_unsupported', False):
+            try:
+                if os.path.exists(dst_eps):
+                    os.remove(dst_eps)
+                self._save(src_cdxml, dst_eps)
+                if _is_eps(dst_eps):
+                    return 'chemdraw-eps'
+                self.errors.append('EPS save: ChemDraw did not write an EPS')
+            except Exception as ex:
+                self.errors.append('EPS save: %s' % ex)
+            if os.path.exists(dst_eps) and not _is_eps(dst_eps):
+                os.remove(dst_eps)
+            self.eps_unsupported = True   # do not try again for the remaining pieces
+        if self.inkscape and pdf_path and _is_pdf(pdf_path):
+            try:
+                r = subprocess.run([self.inkscape, pdf_path, '--export-type=eps',
+                                    '--export-area-page', '--export-filename=' + dst_eps],
+                                   capture_output=True, text=True)
+                if _is_eps(dst_eps):
+                    return 'chemdraw-pdf-inkscape'
+                self.errors.append('Inkscape (PDF->EPS): %s' % (r.stderr or '').strip()[-300:])
+            except Exception as ex:
+                self.errors.append('Inkscape (PDF->EPS): %s' % ex)
+        elif not self.inkscape:
+            self.errors.append('PDF->EPS fallback skipped: Inkscape not found')
         return None
 
     def quit(self):
@@ -947,6 +1063,12 @@ class Renderer:
         # other fragment-level texts
         for t in frag.findall('t'):
             self.draw_text(ctx, t)
+        # graphics stored inside the fragment (e.g. a circled charge symbol)
+        for g in frag.findall('graphic'):
+            if not g.get('SupersededBy'):
+                ctx.save()
+                self.draw_graphic(ctx, g)
+                ctx.restore()
 
     def ring_side(self, a, b, nodes, adj):
         """If the bond is in a ring: +1/-1 towards the ring center (relative to left_normal)."""
@@ -1555,7 +1677,9 @@ class Renderer:
             one((x0, y0), (x0, y1), kind)   # left bracket: lips point right
             one((x1, y1), (x1, y0), kind)   # right bracket: lips point left
         else:
-            one((bb[0], bb[1]), (bb[2], bb[3]), bt)
+            # single bracket: ChemDraw stores it so that the lips point to the
+            # right of the start->end direction -> draw it end->start
+            one((bb[2], bb[3]), (bb[0], bb[1]), bt)
 
     # -- entry point --
     def gather(self, el, out):
@@ -1597,26 +1721,56 @@ class Renderer:
             ctx.restore()
 
 
-def render_unit_python(doc, unit, out_pdf, margin=2.0, title=None):
+def record_unit_python(doc, unit):
+    """Draws the unit once onto a (vector) recording surface. Returns
+    (surface, ink extents) or None if nothing was drawn."""
     import cairo
     rec = cairo.RecordingSurface(cairo.CONTENT_COLOR_ALPHA, None)
     ctx = cairo.Context(rec)
     Renderer(doc).draw_unit(ctx, unit)
     x, y, w, h = rec.ink_extents()
     if w <= 0 or h <= 0:
-        return False
+        return None
+    return rec, (x, y, w, h)
+
+
+def write_python(recorded, out_path, fmt, margin=2.0, title=None):
+    """Writes a recorded unit as pdf / png (PNG_DPI, transparent) / eps."""
+    import cairo
+    rec, (x, y, w, h) = recorded
     W, H = w + 2 * margin, h + 2 * margin
-    pdf = cairo.PDFSurface(out_pdf, W, H)
-    try:
-        if title:
-            pdf.set_metadata(cairo.PDF_METADATA_TITLE, title)
-        pdf.set_metadata(cairo.PDF_METADATA_CREATOR, 'cdxml_to_pdfs.py')
-    except Exception:
-        pass
-    c2 = cairo.Context(pdf)
+    if fmt == 'png':
+        s = PNG_DPI / 72.0
+        img = cairo.ImageSurface(cairo.FORMAT_ARGB32,
+                                 max(1, int(math.ceil(W * s))), max(1, int(math.ceil(H * s))))
+        c2 = cairo.Context(img)          # a new ARGB32 surface is fully transparent
+        c2.scale(s, s)
+        c2.set_source_surface(rec, -x + margin, -y + margin)
+        c2.paint()
+        img.flush()
+        img.write_to_png(out_path)
+        img.finish()
+        png_set_dpi(out_path, PNG_DPI)
+        return _is_png(out_path)
+    if fmt == 'eps':
+        surf = cairo.PSSurface(out_path, W, H)
+        surf.set_eps(True)
+        try:
+            surf.dsc_comment('%%Creator: cdxml_to_pdfs.py')
+        except Exception:
+            pass
+    else:
+        surf = cairo.PDFSurface(out_path, W, H)
+        try:
+            if title:
+                surf.set_metadata(cairo.PDF_METADATA_TITLE, title)
+            surf.set_metadata(cairo.PDF_METADATA_CREATOR, 'cdxml_to_pdfs.py')
+        except Exception:
+            pass
+    c2 = cairo.Context(surf)
     c2.set_source_surface(rec, -x + margin, -y + margin)
     c2.paint()
-    pdf.finish()
+    surf.finish()
     return True
 
 
@@ -1625,19 +1779,26 @@ def render_unit_python(doc, unit, out_pdf, margin=2.0, title=None):
 # ----------------------------------------------------------------------------
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='ChemDraw CDXML -> one PDF per structure / group')
+    ap = argparse.ArgumentParser(
+        description='ChemDraw CDXML -> one PDF / PNG / EPS file per structure / group')
     ap.add_argument('input', nargs='?', help='input .cdxml file')
     ap.add_argument('--diag', action='store_true', help='check the environment (pycairo, ChemDraw COM, ...)')
     ap.add_argument('--progid', help='ChemDraw COM ProgID to use (see --diag)')
-    ap.add_argument('-o', '--outdir', help='output folder (default: <file name>_pdf next to the input)')
+    ap.add_argument('-f', '--format', choices=['pdf', 'png', 'eps', 'all'], default='pdf',
+                    help='output format: pdf (default), png (%d dpi, transparent background), '
+                         'eps, or all three. Every format goes into its own '
+                         '<file name>_<format> folder' % PNG_DPI)
+    ap.add_argument('-o', '--outdir',
+                    help='folder in which the <file name>_pdf / _png / _eps folders are created '
+                         '(default: the folder of the input file)')
     ap.add_argument('--backend', choices=['auto', 'chemdraw', 'python'], default='auto',
                     help='auto: ChemDraw if available, otherwise python (default)')
     ap.add_argument('--include-loose', action='store_true',
-                    help='also export ungrouped free-standing texts/arrows/graphics as separate PDFs')
+                    help='also export ungrouped free-standing texts/arrows/graphics as separate files')
     ap.add_argument('--no-attach', action='store_true',
                     help='do NOT attach charge symbols/brackets to the structure automatically')
     ap.add_argument('--keep-cdxml', action='store_true',
-                    help='also keep the per-piece .cdxml files')
+                    help='also keep the per-piece .cdxml files (in <file name>_cdxml)')
     ap.add_argument('--margin', type=float, default=2.0, help='margin around the drawing in points (default 2)')
     ap.add_argument('--no-crop', action='store_true', help='do not crop the PDFs saved by ChemDraw')
     args = ap.parse_args(argv)
@@ -1651,8 +1812,11 @@ def main(argv=None):
     if not os.path.exists(src):
         raise SystemExit('File not found: %s' % src)
     stem = safe_name(os.path.splitext(os.path.basename(src))[0])
-    outdir = os.path.abspath(args.outdir or os.path.join(os.path.dirname(src), stem + '_pdf'))
-    os.makedirs(outdir, exist_ok=True)
+    base = os.path.abspath(args.outdir or os.path.dirname(src))
+    formats = list(FORMATS) if args.format == 'all' else [args.format]
+    outdirs = {fmt: os.path.join(base, '%s_%s' % (stem, fmt)) for fmt in formats}
+    for d in outdirs.values():
+        os.makedirs(d, exist_ok=True)
 
     root = load_cdxml(src)
     units, skipped = collect_units(root, include_loose=args.include_loose, attach=not args.no_attach)
@@ -1663,6 +1827,8 @@ def main(argv=None):
     if skipped:
         print('%d free-standing (ungrouped) text/arrow/graphic object(s) skipped (use --include-loose to export them)'
               % len(skipped))
+    print('Format(s): %s%s' % (', '.join(formats),
+                               ('  (PNG: %d dpi, transparent background)' % PNG_DPI) if 'png' in formats else ''))
 
     backend = args.backend
     cd = None
@@ -1680,26 +1846,60 @@ def main(argv=None):
             raise SystemExit('The chemdraw backend only works on Windows.')
 
     doc = None
-    cdxml_dir = outdir if args.keep_cdxml else tempfile.mkdtemp(prefix='cdxml_split_')
+    work_dir = tempfile.mkdtemp(prefix='cdxml_split_')   # intermediate files
+    cdxml_dir = os.path.join(base, stem + '_cdxml') if args.keep_cdxml else work_dir
+    os.makedirs(cdxml_dir, exist_ok=True)
     width = max(3, len(str(len(units))))
-    ok = 0
+    ok = {fmt: 0 for fmt in formats}
     try:
         for i, u in enumerate(units, 1):
             name = '%s_%0*d_%s' % (stem, width, i, u.label())
-            pdf_path = os.path.join(outdir, name + '.pdf')
+            paths = {fmt: os.path.join(outdirs[fmt], name + '.' + fmt) for fmt in formats}
             cdx_path = os.path.join(cdxml_dir, name + '.cdxml')
             write_unit_cdxml(root, u, cdx_path)
-            how = None
+            done = {}   # format -> how it was made
+
+            # 1) ChemDraw: PDF first (also the source of the PNG and, if needed, of the EPS)
             if cd is not None:
-                how = cd.to_pdf(cdx_path, pdf_path)
-                if how and not args.no_crop:
-                    crop_pdf_to_ink(pdf_path, args.margin)
-                if how is None:
-                    print('  ! %s: ChemDraw could not save it as PDF:\n      %s'
-                          % (name, '\n      '.join(cd.errors)))
-                    if backend == 'chemdraw':
-                        continue
-            if how is None:
+                pdf_path = paths.get('pdf') or os.path.join(work_dir, name + '.pdf')
+                how = None
+
+                def make_pdf():
+                    h = cd.to_pdf(cdx_path, pdf_path)
+                    if h and not args.no_crop:
+                        crop_pdf_to_ink(pdf_path, args.margin)
+                    if h is None:
+                        print('  ! %s: ChemDraw could not save it as PDF:\n      %s'
+                              % (name, '\n      '.join(cd.errors)))
+                    return h
+
+                if 'pdf' in formats or 'png' in formats:
+                    how = make_pdf()
+                    if how and 'pdf' in formats:
+                        done['pdf'] = how
+                    if how and 'png' in formats:
+                        try:
+                            if pdf_to_png(pdf_path, paths['png']):
+                                done['png'] = how + '+pdfium'
+                        except Exception as ex:
+                            print('  ! %s: PDF -> PNG failed (pip install pypdfium2 pillow): %s'
+                                  % (name, ex))
+                if 'eps' in formats:
+                    eh = cd.to_eps(cdx_path, paths['eps'], pdf_path if how else None)
+                    if eh is None and 'pdf' not in formats and 'png' not in formats:
+                        # EPS only, and ChemDraw cannot save EPS directly -> via its PDF
+                        how = make_pdf()
+                        if how:
+                            eh = cd.to_eps(cdx_path, paths['eps'], pdf_path)
+                    if eh:
+                        done['eps'] = eh
+                    else:
+                        print('  ! %s: ChemDraw could not save it as EPS:\n      %s'
+                              % (name, '\n      '.join(cd.errors)))
+
+            # 2) python renderer for everything ChemDraw did not make
+            missing = [fmt for fmt in formats if fmt not in done]
+            if missing and backend != 'chemdraw':
                 if doc is None:
                     try:
                         import cairo  # noqa
@@ -1711,19 +1911,27 @@ def main(argv=None):
                             '  conda install -c conda-forge pycairo cairo'
                             % (type(ex).__name__, ex))
                     doc = Doc(root)
-                if render_unit_python(doc, u, pdf_path, margin=args.margin, title=name):
-                    how = 'python'
-            if how:
-                ok += 1
-                print('  %s.pdf  [%s]' % (name, how))
-            else:
+                recorded = record_unit_python(doc, u)
+                if recorded is not None:
+                    for fmt in missing:
+                        if write_python(recorded, paths[fmt], fmt, margin=args.margin, title=name):
+                            done[fmt] = 'python'
+
+            if not done:
                 print('  ! %s: empty, skipped' % name)
+            for fmt in formats:
+                if fmt in done:
+                    ok[fmt] += 1
+                    print('  %s/%s.%s  [%s]' % (os.path.basename(outdirs[fmt]), name, fmt, done[fmt]))
+                elif done:
+                    print('  ! %s.%s: not made' % (name, fmt))
     finally:
         if cd is not None:
             cd.quit()
-        if not args.keep_cdxml:
-            shutil.rmtree(cdxml_dir, ignore_errors=True)
-    print('Done: %d PDF(s) -> %s' % (ok, outdir))
+        shutil.rmtree(work_dir, ignore_errors=True)
+    print('Done:')
+    for fmt in formats:
+        print('  %d %s file(s) -> %s' % (ok[fmt], fmt.upper(), outdirs[fmt]))
 
 
 if __name__ == '__main__':

@@ -1,35 +1,51 @@
 # cdxml-to-pdfs
 
-!\[Built with Claude](https://img.shields.io/badge/Built%20with-Claude%20AI-D97757?logo=claude\&logoColor=white)
+![Built with Claude](https://img.shields.io/badge/Built%20with-Claude%20AI-D97757?logo=claude&logoColor=white)
 
-> This tool was written with the help of \[Claude](https://claude.ai), an AI assistant made by Anthropic.
+> This tool was written with the help of [Claude](https://claude.ai), an AI assistant made by Anthropic.
 
-Export every structure of a ChemDraw `.cdxml` file to its own PDF, keeping
-grouped objects together and keeping the original look (fonts, line widths,
-bond spacing, arrows).
-
-```
-python cdxml\_to\_pdfs.py example.cdxml
-```
+Export every structure of a ChemDraw `.cdxml` file to its own PDF, PNG and/or
+EPS file, keeping grouped objects together and keeping the original look
+(fonts, line widths, bond spacing, arrows).
 
 ```
-4 object(s) found (fragment: 2, group: 1, reaction\_group: 1)
-1 free-standing (ungrouped) text/arrow/graphic object(s) skipped (use --include-loose to export them)
-ChemDraw COM: ChemDraw\_x64.Application
-  drawing\_001\_fragment.pdf  \[chemdraw-pdf]
-  drawing\_002\_group.pdf  \[chemdraw-pdf]
-  drawing\_003\_reaction\_group.pdf  \[chemdraw-pdf]
-  drawing\_004\_fragment.pdf  \[chemdraw-pdf]
-Done: 4 PDF(s) -> C:\\...\\drawing\_pdf
+python cdxml_to_pdfs.py example.cdxml -f all
 ```
+
+```
+4 object(s) found (fragment: 2, group: 1, reaction_group: 1)
+2 free-standing (ungrouped) text/arrow/graphic object(s) skipped (use --include-loose to export them)
+Format(s): pdf, png, eps  (PNG: 600 dpi, transparent background)
+ChemDraw COM: ChemDraw_x64.Application
+  example_pdf/example_001_reaction_group.pdf  [chemdraw-pdf]
+  example_png/example_001_reaction_group.png  [chemdraw-pdf+pdfium]
+  example_eps/example_001_reaction_group.eps  [chemdraw-eps]
+  ...
+Done:
+  4 PDF file(s) -> C:\...\example_pdf
+  4 PNG file(s) -> C:\...\example_png
+  4 EPS file(s) -> C:\...\example_eps
+```
+
+## Output formats
+
+|`-f / --format`|Result|Folder|
+|-|-|-|
+|`pdf` (default)|vector PDF|`<name>_pdf/`|
+|`png`|PNG, **600 dpi, transparent background** (fixed, no options)|`<name>_png/`|
+|`eps`|vector EPS|`<name>_eps/`|
+|`all`|all three|`<name>_pdf/`, `<name>_png/`, `<name>_eps/`|
+
+Every format always goes into its own folder, also with `all`. The folders are
+created next to the input file, or inside the folder given with `-o`.
 
 ## How objects are split
 
 |In ChemDraw|Result|
 |-|-|
-|Grouped objects (e.g. anion + counter-ion + brackets + charge)|one PDF: `\*\_group.pdf`|
-|Grouped reaction (structures + arrow + reagent text)|one PDF: `\*\_reaction\_group.pdf`|
-|Ungrouped structure|one PDF per structure: `\*\_fragment.pdf`|
+|Grouped objects (e.g. anion + counter-ion + brackets + charge)|one PDF: `*_group.pdf`|
+|Grouped reaction (structures + arrow + reagent text)|one PDF: `*_reaction_group.pdf`|
+|Ungrouped structure|one PDF per structure: `*_fragment.pdf`|
 |Charge symbol, bracket or short charge text (`2−`, `+`) overlapping an ungrouped structure|attached to that structure (turn off with `--no-attach`)|
 |Free-standing text, arrow or shape that is not grouped|skipped (export with `--include-loose`)|
 
@@ -45,6 +61,10 @@ and saves it as PDF, so the output is exactly what ChemDraw draws. If your
 ChemDraw version cannot save PDF directly, the script saves EMF and converts
 it to PDF with [Inkscape](https://inkscape.org/) (if installed). PDFs that
 ChemDraw saves as a full page are cropped to the drawing automatically.
+PNG files are made from this ChemDraw PDF (rasterised at 600 dpi with
+pypdfium2 on a transparent background). EPS files are saved by ChemDraw
+directly; if your version cannot do that, the ChemDraw PDF is converted to EPS
+with Inkscape.
 
 **`python` (anywhere, no ChemDraw needed).** A built-in renderer based on
 pycairo. It uses the coordinates, fonts (e.g. Roboto, Arial), sizes and the
@@ -56,7 +76,8 @@ and some graphics are approximated).
 **`auto` (default).** On Windows, ChemDraw is tried first. If ChemDraw is not
 available or cannot save a piece, that piece is rendered with the python
 backend. The tag at the end of each output line shows which one was used:
-`\[chemdraw-pdf]`, `\[chemdraw-emf-inkscape]` or `\[python]`.
+`[chemdraw-pdf]`, `[chemdraw-emf-inkscape]`, `[chemdraw-eps]`,
+`[chemdraw-pdf-inkscape]`, `[...+pdfium]` (PNG from the ChemDraw PDF) or `[python]`.
 
 ## Installation
 
@@ -69,44 +90,47 @@ pip install -r requirements.txt
 |Package|Needed for|
 |-|-|
 |`pywin32`|`chemdraw` backend (Windows only)|
-|`pypdf`, `pypdfium2`, `pillow`|cropping the PDFs saved by ChemDraw|
-|`pycairo`|`python` backend|
-|Inkscape (optional)|EMF → PDF fallback of the `chemdraw` backend|
+|`pypdf`, `pypdfium2`, `pillow`|cropping the PDFs saved by ChemDraw; PNG output of the `chemdraw` backend|
+|`pycairo`|`python` backend (PDF, PNG and EPS)|
+|Inkscape (optional)|EMF → PDF and PDF → EPS fallbacks of the `chemdraw` backend|
 
 Check that everything is found:
 
 ```
-python cdxml\_to\_pdfs.py --diag
+python cdxml_to_pdfs.py --diag
 ```
 
 ## Usage
 
 ```
-python cdxml\_to\_pdfs.py drawing.cdxml                          # auto backend, output in drawing\_pdf\\
-python cdxml\_to\_pdfs.py drawing.cdxml -o out --backend chemdraw
-python cdxml\_to\_pdfs.py drawing.cdxml --backend python --include-loose
-python cdxml\_to\_pdfs.py drawing.cdxml --keep-cdxml             # also keep the per-object .cdxml files
+python cdxml_to_pdfs.py drawing.cdxml                          # PDF -> drawing_pdf\
+python cdxml_to_pdfs.py drawing.cdxml -f png                   # PNG -> drawing_png\
+python cdxml_to_pdfs.py drawing.cdxml -f all                   # drawing_pdf\, drawing_png\, drawing_eps\
+python cdxml_to_pdfs.py drawing.cdxml -f eps -o out --backend chemdraw   # out\drawing_eps\
+python cdxml_to_pdfs.py drawing.cdxml --backend python --include-loose
+python cdxml_to_pdfs.py drawing.cdxml --keep-cdxml             # also keep the per-object .cdxml files
 ```
 
 |Option|Description|
 |-|-|
-|`-o, --outdir DIR`|output folder (default: `<file name>\_pdf` next to the input)|
+|`-f, --format`|`pdf` (default), `png` (600 dpi, transparent), `eps` or `all`|
+|`-o, --outdir DIR`|folder in which the `<file name>_pdf` / `_png` / `_eps` folders are created (default: the folder of the input)|
 |`--backend`|`auto` (default), `chemdraw` or `python`|
 |`--include-loose`|also export ungrouped free-standing texts / arrows / shapes|
 |`--no-attach`|do not attach charge symbols / brackets to structures automatically|
-|`--keep-cdxml`|keep the per-object `.cdxml` files (they open in ChemDraw unchanged)|
+|`--keep-cdxml`|keep the per-object `.cdxml` files in `<file name>_cdxml` (they open in ChemDraw unchanged)|
 |`--margin PT`|margin around the drawing in points (default 2)|
 |`--no-crop`|do not crop the PDFs saved by ChemDraw|
 |`--progid ID`|ChemDraw COM ProgID to use (see `--diag`)|
 |`--diag`|check the environment and exit|
 
-Output files are named `<input>\_<number>\_<kind>.pdf`, numbered in document
-order. An example drawing (`example.cdxml`) and the PDFs made from it (`example\_pdf/`)
+Output files are named `<input>_<number>_<kind>.<format>`, numbered in document
+order. An example drawing (`example.cdxml`) and the PDFs made from it (`example_pdf/`)
 are included in the repository.
 
 ## Troubleshooting
 
-**`pycairo cannot be loaded: ImportError: DLL load failed while importing \_cairo`**
+**`pycairo cannot be loaded: ImportError: DLL load failed while importing _cairo`**
 The pycairo installed in Anaconda is missing its cairo DLL. Reinstall the pip
 wheel (it bundles the DLL):
 
@@ -119,10 +143,10 @@ or `conda install -c conda-forge pycairo cairo`.
 **`ChemDraw not available (... Invalid class string ...)`**
 ChemDraw's COM object is registered under a different name. Run `--diag`: it
 lists the ChemDraw ProgIDs found in the registry (e.g.
-`ChemDraw\_x64.Application` for Revvity ChemDraw). The script picks them up
+`ChemDraw_x64.Application` for Revvity ChemDraw). The script picks them up
 automatically; you can also force one with `--progid`.
 
-**`ChemDraw could not save it as PDF`**
+**`ChemDraw could not save it as PDF` / `as EPS`**
 The exact error from ChemDraw / Inkscape is printed under this line. With
 `--backend auto` the piece is then rendered with the python backend instead.
 
@@ -131,6 +155,8 @@ The exact error from ChemDraw / Inkscape is printed under this line. With
 * The `chemdraw` backend needs Windows with ChemDraw installed.
 * Fonts used in the drawing must be installed on the machine (for both
 backends); a missing font is silently substituted.
+* EPS has no transparency and its bounding box is fitted to the drawing, so
+`--margin` may not show in EPS files.
 * The `python` backend does not draw orbitals, embedded objects (images, OLE)
 or TLC plates.
 
