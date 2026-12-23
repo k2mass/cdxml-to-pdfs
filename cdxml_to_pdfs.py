@@ -2,16 +2,17 @@
 # -*- coding: utf-8 -*-
 """
 cdxml_to_pdfs.py  -  Export every structure / group of a ChemDraw CDXML file to its own
-                     PDF, PNG and/or EPS file.
+                     PDF, PNG, EPS and/or SVG file.
 
 Output formats (-f / --format)
 ------------------------------
 * pdf  (default)  vector PDF
 * png             600 dpi, transparent background (fixed, not configurable)
 * eps             vector EPS
-* all             all three
+* svg             vector SVG (text as outlines, so it looks the same everywhere)
+* all             all four
 Every format goes into its own folder next to the input (or inside -o DIR):
-    <name>_pdf/   <name>_png/   <name>_eps/
+    <name>_pdf/   <name>_png/   <name>_eps/   <name>_svg/
 
 What it does
 ------------
@@ -33,11 +34,15 @@ Two output backends
    PDF. The output is therefore EXACTLY what ChemDraw draws (fonts, line
    widths, double bonds, arrows ...).
    If your ChemDraw version cannot save PDF directly, it saves EMF and
-   converts it to PDF with Inkscape (if installed).
+   converts it to PDF with Inkscape (if installed). The size of an EMF depends
+   on the monitor, so it is measured in every run and corrected to 100 %.
    PNG: the ChemDraw PDF is rasterised at 600 dpi with pypdfium2 on a
    transparent background.
-   EPS: ChemDraw saves EPS directly; if it cannot, the ChemDraw PDF is
-   converted to EPS with Inkscape.
+   EPS: made from the ChemDraw PDF with Inkscape, text as outlines. (ChemDraw's
+   own EPS replaces fonts, e.g. Roboto -> Times, and loses bold / italic; it is
+   only used if Inkscape is missing.)
+   SVG: made from the ChemDraw PDF with PyMuPDF (or with Inkscape if PyMuPDF
+   is missing).
 
 2) python  (runs anywhere, no ChemDraw needed)
    Built-in renderer (pycairo). Uses the coordinates, fonts (e.g. Roboto),
@@ -52,16 +57,18 @@ Usage
 -----
     python cdxml_to_pdfs.py drawing.cdxml                   (PDF -> drawing_pdf/)
     python cdxml_to_pdfs.py drawing.cdxml -f png            (PNG -> drawing_png/)
-    python cdxml_to_pdfs.py drawing.cdxml -f all            (drawing_pdf/, drawing_png/, drawing_eps/)
+    python cdxml_to_pdfs.py drawing.cdxml -f svg            (SVG -> drawing_svg/)
+    python cdxml_to_pdfs.py drawing.cdxml -f all            (all four folders)
     python cdxml_to_pdfs.py drawing.cdxml -f eps -o output_folder --backend chemdraw
     python cdxml_to_pdfs.py drawing.cdxml --backend python --include-loose
     python cdxml_to_pdfs.py drawing.cdxml --keep-cdxml     (also keeps the per-piece .cdxml files)
     python cdxml_to_pdfs.py --diag                          (environment check)
 
 Installation (Anaconda Prompt):
-    pip install pycairo pywin32 pypdf pypdfium2 pillow
+    pip install pycairo pywin32 pypdf pypdfium2 pillow pymupdf
 (pywin32 is only needed for the chemdraw backend; pypdf + pypdfium2 + pillow for
- cropping the PDFs saved by ChemDraw and for making PNGs from them.)
+ cropping the PDFs saved by ChemDraw and for making PNGs from them; pymupdf for
+ making SVGs from them.)
 """
 
 import argparse
@@ -150,7 +157,7 @@ SKIP_TAGS = {'scheme', 'step', 'objecttag', 'chemicalproperty', 'annotation',
              'geometry', 'constraint', 'border', 'splitter', 'templategrid',
              'bracketedgroup'}   # bracketedgroup: metadata only (which atoms a bracket encloses)
 UNIT_TAGS = {'group', 'fragment', 'altgroup'}
-FORMATS = ('pdf', 'png', 'eps')
+FORMATS = ('pdf', 'png', 'eps', 'svg')
 PNG_DPI = 600          # fixed resolution of the PNG output (transparent background)
 CHARGE_TEXT_RE = re.compile(r'^\s*[0-9]*\s*[+\-\u2212\u2013\u2022\u00b7\u2295\u2296\u2219]+\s*[0-9]*\s*$|^\s*[nmxyz]\s*$')
 
@@ -307,6 +314,27 @@ def _is_eps(path):
         return False
 
 
+def eps_set_page(path, width, height):
+    """cairo (and so Inkscape) sets the bounding box of an EPS to the ink; this
+    sets it to the whole page, so that the margin is the same as in the PDF."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    m = re.search(br'\n1 0 0 -1 0 ([\d.]+) cm', data)   # y of the top edge of the page
+    if not m or not data.startswith(b'%!PS'):
+        return False
+    top = float(m.group(1))
+    low = top - height
+    box = '%d %d %d %d' % (0, math.floor(low + 1e-3), math.ceil(width - 1e-3), math.ceil(top - 1e-3))
+    head = '%%%%BoundingBox: %s\n%%%%HiResBoundingBox: 0 %.3f %.3f %.3f' % (box, low, width, top)
+    data = re.sub(br'%%HiResBoundingBox:[^\r\n]*[\r\n]+', b'', data)
+    data = re.sub(br'%%BoundingBox:[^\r\n]*', lambda _: head.encode('ascii'), data, count=1)
+    data = re.sub(br'%%PageBoundingBox:[^\r\n]*',
+                  lambda _: ('%%PageBoundingBox: ' + box).encode('ascii'), data, count=1)
+    with open(path, 'wb') as f:
+        f.write(data)
+    return True
+
+
 def png_set_dpi(path, dpi=None):
     """Writes the resolution (pHYs chunk) into a PNG file, without extra packages."""
     import struct
@@ -360,6 +388,48 @@ def _is_png(path):
             return f.read(8) == b'\x89PNG\r\n\x1a\n'
     except OSError:
         return False
+
+
+def _is_svg(path):
+    try:
+        return ET.parse(path).getroot().tag == '{http://www.w3.org/2000/svg}svg'
+    except (OSError, ET.ParseError):
+        return False
+
+
+def svg_finish(path, size_in_pt=True):
+    """Clean-up of a freshly written SVG:
+    * size_in_pt: cairo and MuPDF write the size in points but without a unit,
+      which every program reads as px (= 75 % of the real size) -> add 'pt'.
+    * the ids (glyph-0-1, font_1_1 ...) are the same in every file; if several
+      SVGs are pasted into one HTML page, the letters of one drawing would show
+      up in another -> make them unique per file."""
+    import zlib
+    with open(path, 'r', encoding='utf-8') as f:
+        s = f.read()
+    start = s.index('<svg')
+    end = s.index('>', start)
+    head, body = s[:end], s[end:]
+    if size_in_pt:
+        head = re.sub(r'(\s(?:width|height)="[\d.]+)"', r'\1pt"', head)
+    prefix = 's%08x-' % (zlib.crc32(os.path.basename(path).encode('utf-8')) & 0xffffffff)
+    body = re.sub(r'(\sid="|href="#|url\(#)', lambda m: m.group(1) + prefix, body)
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(head + body)
+    return _is_svg(path)
+
+
+def pdf_to_svg(pdf_path, svg_path):
+    """Converts page 1 of a PDF to SVG, text as outlines (PyMuPDF)."""
+    import pymupdf
+    doc = pymupdf.open(pdf_path)
+    try:
+        svg = doc[0].get_svg_image(text_as_path=True)
+    finally:
+        doc.close()
+    with open(svg_path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(svg)
+    return svg_finish(svg_path)
 
 
 def find_inkscape():
@@ -433,7 +503,7 @@ def diagnose():
         import cairo
         print('pycairo: OK', cairo.version, '| cairo lib', cairo.cairo_version_string(),
               '| PDF:', cairo.HAS_PDF_SURFACE, '| EPS:', cairo.HAS_PS_SURFACE,
-              '| PNG:', cairo.HAS_PNG_FUNCTIONS)
+              '| PNG:', cairo.HAS_PNG_FUNCTIONS, '| SVG:', cairo.HAS_SVG_SURFACE)
     except Exception as ex:
         print('pycairo: ERROR ->', type(ex).__name__, ex)
     try:
@@ -441,7 +511,7 @@ def diagnose():
         print('pywin32: OK')
     except Exception as ex:
         print('pywin32: ERROR ->', type(ex).__name__, ex)
-    for mod in ('pypdf', 'pypdfium2', 'PIL'):
+    for mod in ('pypdf', 'pypdfium2', 'PIL', 'pymupdf'):
         try:
             __import__(mod)
             print('%s: OK' % mod)
@@ -519,29 +589,105 @@ class ChemDrawCOM:
                 os.remove(dst_pdf)
             self.pdf_unsupported = True   # do not try again for the remaining pieces
         # 2) EMF -> PDF with Inkscape
-        if self.inkscape:
-            emf = os.path.splitext(dst_pdf)[0] + '.emf'
-            try:
-                self._save(src_cdxml, emf)
-                if os.path.exists(emf):
-                    r = subprocess.run([self.inkscape, emf, '--export-type=pdf',
-                                        '--export-filename=' + dst_pdf],
-                                       capture_output=True, text=True)
-                    os.remove(emf)
-                    if _is_pdf(dst_pdf):
-                        return 'chemdraw-emf-inkscape'
-                    self.errors.append('Inkscape: %s' % (r.stderr or '').strip()[-300:])
-                else:
-                    self.errors.append('EMF save: no file was created')
-            except Exception as ex:
-                self.errors.append('EMF save: %s' % ex)
-        else:
+        return 'chemdraw-emf-inkscape' if self._emf_pdf(src_cdxml, dst_pdf) else None
+
+    def _emf_pdf(self, src_cdxml, dst_pdf):
+        if not self.inkscape:
             self.errors.append('EMF fallback skipped: Inkscape not found')
-        return None
+            return False
+        emf = os.path.splitext(dst_pdf)[0] + '.emf'
+        try:
+            self._save(src_cdxml, emf)
+            if os.path.exists(emf):
+                # --export-area-drawing: the frame of ChemDraw's EMF can be smaller
+                # than the drawing (e.g. the bottom of brackets is outside), and
+                # with the page as export area Inkscape would cut that part off.
+                r = subprocess.run([self.inkscape, emf, '--export-type=pdf',
+                                    '--export-area-drawing',
+                                    '--export-filename=' + dst_pdf],
+                                   capture_output=True, text=True)
+                os.remove(emf)
+                if _is_pdf(dst_pdf):
+                    return True
+                self.errors.append('Inkscape: %s' % (r.stderr or '').strip()[-300:])
+            else:
+                self.errors.append('EMF save: no file was created')
+        except Exception as ex:
+            self.errors.append('EMF save: %s' % ex)
+        return False
+
+    def emf_scale(self, root, work_dir):
+        """Size of the EMF -> PDF drawings relative to the real size (1.0 = 100 %).
+
+        ChemDraw draws the EMF with the logical resolution of the screen (Windows
+        display scaling), but the EMF header holds the physical size of the
+        monitor, and Inkscape uses that. E.g. on a 344 mm wide 1920 px display at
+        125 % everything comes out at 84.6 %. So a square of known size goes
+        through the same steps, and its sides are measured (once per run)."""
+        if hasattr(self, '_emf_scale'):
+            return self._emf_scale
+        self._emf_scale = None
+        side = 144.0
+        x0, y0 = 100.0, 100.0
+        frag = ET.Element('fragment', {'id': '900001'})
+        corners = [(x0, y0), (x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side)]
+        for i, (x, y) in enumerate(corners):
+            ET.SubElement(frag, 'n', {'id': str(900002 + i), 'p': '%.2f %.2f' % (x, y)})
+        for i in range(4):
+            ET.SubElement(frag, 'b', {'id': str(900006 + i), 'B': str(900002 + i),
+                                      'E': str(900002 + (i + 1) % 4)})
+        cdx = os.path.join(work_dir, 'size_check.cdxml')
+        pdf = os.path.join(work_dir, 'size_check.pdf')
+        write_unit_cdxml(root, Unit('fragment', [frag]), cdx)
+        self.errors = []
+        if self._emf_pdf(cdx, pdf):
+            try:
+                w, h = _side_distances(pdf)
+                if min(w, h) > 0.2 * side and abs(w - h) < 0.01 * max(w, h):
+                    self._emf_scale = (w + h) / 2.0 / side
+                else:
+                    self.errors.append('unexpected size: %.2f x %.2f pt' % (w, h))
+            except Exception as ex:
+                self.errors.append('%s: %s' % (type(ex).__name__, ex))
+        if self._emf_scale:
+            print('Size check: the EMF of ChemDraw is %.1f %% of the real size, correcting it to 100 %%'
+                  % (100 * self._emf_scale))
+        else:
+            print('  ! The size could not be measured, so the PDF / PNG / EPS / SVG files may be smaller\n'
+                  '    or larger than the original drawing: %s' % '; '.join(self.errors))
+        return self._emf_scale
 
     def to_eps(self, src_cdxml, dst_eps, pdf_path=None):
-        """1) ChemDraw saves EPS directly, 2) the ChemDraw PDF -> EPS with Inkscape."""
+        """1) the ChemDraw PDF -> EPS with Inkscape (text as outlines, so the fonts
+        are right everywhere), 2) ChemDraw's own EPS, which may replace the fonts."""
         self.errors = []
+        if not self.inkscape:
+            self.errors.append('PDF->EPS skipped: Inkscape not found')
+        elif pdf_path and _is_pdf(pdf_path):
+            tmp = os.path.splitext(dst_eps)[0] + '.tmp.svg'
+            try:
+                if os.path.exists(dst_eps):
+                    os.remove(dst_eps)
+                try:
+                    pdf_to_svg(pdf_path, tmp)     # already outlines: no font is needed any more
+                    src = tmp
+                except Exception:
+                    src = pdf_path
+                r = subprocess.run([self.inkscape, src, '--export-type=eps', '--export-area-page',
+                                    '--export-text-to-path', '--export-filename=' + dst_eps],
+                                   capture_output=True, text=True)
+                if _is_eps(dst_eps):
+                    try:
+                        eps_set_page(dst_eps, *_pdf_size(pdf_path))
+                    except ImportError:
+                        pass                      # only the margin is missing
+                    return 'inkscape'
+                self.errors.append('Inkscape (PDF->EPS): %s' % (r.stderr or '').strip()[-300:])
+            except Exception as ex:
+                self.errors.append('Inkscape (PDF->EPS): %s' % ex)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
         if not getattr(self, 'eps_unsupported', False):
             try:
                 if os.path.exists(dst_eps):
@@ -555,18 +701,34 @@ class ChemDrawCOM:
             if os.path.exists(dst_eps) and not _is_eps(dst_eps):
                 os.remove(dst_eps)
             self.eps_unsupported = True   # do not try again for the remaining pieces
-        if self.inkscape and pdf_path and _is_pdf(pdf_path):
+        return None
+
+    def to_svg(self, pdf_path, dst_svg):
+        """The ChemDraw PDF -> SVG: 1) with PyMuPDF, 2) with Inkscape."""
+        self.errors = []
+        try:
+            if pdf_to_svg(pdf_path, dst_svg):
+                return 'mupdf'
+            self.errors.append('PyMuPDF (PDF->SVG): no valid SVG was written')
+        except ImportError as ex:
+            self.errors.append('PyMuPDF not found (pip install -U pymupdf): %s' % ex)
+        except Exception as ex:
+            self.errors.append('PyMuPDF (PDF->SVG): %s' % ex)
+        if os.path.exists(dst_svg):
+            os.remove(dst_svg)
+        if self.inkscape:
             try:
-                r = subprocess.run([self.inkscape, pdf_path, '--export-type=eps',
-                                    '--export-area-page', '--export-filename=' + dst_eps],
+                r = subprocess.run([self.inkscape, pdf_path, '--export-type=svg', '--export-plain-svg',
+                                    '--export-text-to-path', '--export-area-page',
+                                    '--export-filename=' + dst_svg],
                                    capture_output=True, text=True)
-                if _is_eps(dst_eps):
-                    return 'chemdraw-pdf-inkscape'
-                self.errors.append('Inkscape (PDF->EPS): %s' % (r.stderr or '').strip()[-300:])
+                if _is_svg(dst_svg) and svg_finish(dst_svg, size_in_pt=False):
+                    return 'inkscape'
+                self.errors.append('Inkscape (PDF->SVG): %s' % (r.stderr or '').strip()[-300:])
             except Exception as ex:
-                self.errors.append('Inkscape (PDF->EPS): %s' % ex)
-        elif not self.inkscape:
-            self.errors.append('PDF->EPS fallback skipped: Inkscape not found')
+                self.errors.append('Inkscape (PDF->SVG): %s' % ex)
+        else:
+            self.errors.append('PDF->SVG fallback skipped: Inkscape not found')
         return None
 
     def quit(self):
@@ -574,6 +736,80 @@ class ChemDrawCOM:
             self.app.Quit()
         except Exception:
             pass
+
+
+def _pdf_size(path):
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(path)
+    try:
+        return doc[0].get_size()
+    finally:
+        doc.close()
+
+
+def _side_distances(path):
+    """Distance (pt) between the left and right, and the top and bottom side of
+    the square in a PDF, from centre line to centre line (so the line width does
+    not matter)."""
+    import pypdfium2 as pdfium
+    scale = 8.0
+    doc = pdfium.PdfDocument(path)
+    try:
+        img = doc[0].render(scale=scale).to_pil().convert('L')
+    finally:
+        doc.close()
+
+    def dist(strip):
+        dark = [i for i, v in enumerate(strip.tobytes()) if v < 128]
+        runs = [[dark[0], dark[0]]]
+        for i in dark[1:]:
+            if i == runs[-1][1] + 1:
+                runs[-1][1] = i
+            else:
+                runs.append([i, i])
+        return (sum(runs[-1]) - sum(runs[0])) / 2.0 / scale
+
+    w, h = img.size
+    return (dist(img.crop((0, h // 2, w, h // 2 + 1))),
+            dist(img.crop((w // 2, 0, w // 2 + 1, h))))
+
+
+def fit_pdf_to_drawing(path, margin_pt=2.0, scale=None):
+    """For the PDFs made from EMF: enlarges the drawing to its real size (scale:
+    its present size, see ChemDrawCOM.emf_scale) and sets the page to the drawing
+    plus the margin on every side. Needs pypdf + pypdfium2."""
+    try:
+        import pypdfium2 as pdfium
+        from pypdf import PdfReader, PdfWriter, Transformation
+        from pypdf.generic import RectangleObject
+    except ImportError as ex:
+        print('  ! size and margin not corrected (pip install pypdf pypdfium2 pillow): %s' % ex)
+        return False
+    k = 1.0 / scale if scale else 1.0
+    res = 8.0
+    doc = pdfium.PdfDocument(path)
+    W, H = doc[0].get_size()
+    img = doc[0].render(scale=res).to_pil().convert('L')
+    doc.close()
+    bb = img.point(lambda v: 255 if v < 250 else 0).getbbox()
+    if not bb:
+        return False
+    x0, y0, x1, y1 = [v / res for v in bb]
+    page = PdfReader(path).pages[0]
+    # lower left corner of the drawing (PDF coordinates: y points up)
+    left = float(page.mediabox.left) + x0
+    low = float(page.mediabox.bottom) + H - y1
+    w = PdfWriter()
+    page = w.add_page(page)
+    page.add_transformation(Transformation((k, 0, 0, k, margin_pt - k * left, margin_pt - k * low)))
+    rect = RectangleObject([0, 0, k * (x1 - x0) + 2 * margin_pt, k * (y1 - y0) + 2 * margin_pt])
+    page.mediabox = rect
+    page.cropbox = rect
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        w.write(f)
+    os.replace(tmp, path)
+    return True
 
 
 def crop_pdf_to_ink(path, margin_pt=2.0):
@@ -1058,6 +1294,9 @@ class Renderer:
                 ctx.set_source_rgb(*doc.elem_color(n if n is not None else frag))
                 ctx.arc(nodes[nid][0], nodes[nid][1], lw / 2.0, 0, 2 * math.pi)
                 ctx.fill()
+        for n in frag.findall('n'):
+            if n.get('ExternalConnectionType') == 'Wavy' and len(adj.get(n.get('id'), ())) == 1:
+                self.draw_attachment_wave(ctx, n, nodes, adj)
         for nid, (placed, geom) in labels.items():
             draw_placed_text(ctx, doc, placed)
         # other fragment-level texts
@@ -1069,6 +1308,34 @@ class Renderer:
                 ctx.save()
                 self.draw_graphic(ctx, g)
                 ctx.restore()
+
+    def draw_attachment_wave(self, ctx, n, nodes, adj):
+        """Wavy line across the end of a bond (attachment point): half circles,
+        perpendicular to the bond. Proportions measured on ChemDraw's output."""
+        import cairo
+        doc = self.doc
+        nid = n.get('id')
+        P = nodes[nid]
+        u = v_norm(v_sub(P, nodes[adj[nid][0][0]]))
+        rad = doc.fsetting(n, 'BoldWidth') / 4.0
+        if rad <= 0 or u == (0.0, 0.0):
+            return
+        cnt = max(3, int(round(1.18 * doc.fsetting(n, 'BondLength') / (2 * rad))))
+        ctx.save()
+        ctx.translate(*P)
+        ctx.rotate(math.atan2(u[0], -u[1]))     # x axis: across the bond
+        ctx.new_path()
+        for i in range(cnt):
+            x = (2 * i + 1 - cnt) * rad
+            if i % 2:
+                ctx.arc(x, 0, rad, math.pi, 2 * math.pi)
+            else:
+                ctx.arc_negative(x, 0, rad, math.pi, 0)
+        ctx.restore()
+        ctx.set_source_rgb(*doc.elem_color(n))
+        ctx.set_line_width(doc.fsetting(n, 'LineWidth'))
+        ctx.set_line_cap(cairo.LINE_CAP_BUTT)
+        ctx.stroke()
 
     def ring_side(self, a, b, nodes, adj):
         """If the bond is in a ring: +1/-1 towards the ring center (relative to left_normal)."""
@@ -1582,6 +1849,12 @@ class Renderer:
         if hs < 0.5:
             hs = 2.5
         st = el.get('SymbolType', 'Plus')
+        if st in ('CirclePlus', 'CircleMinus'):
+            # the first point is the centre, the distance of the second gives the
+            # size (proportions measured on ChemDraw's output)
+            d = math.hypot(bb[2] - bb[0], bb[3] - bb[1])
+            if d >= 0.5:
+                c, hs, lw = (bb[0], bb[1]), 0.4725 * d, 0.83 * lw
 
         def plus(s):
             self.line(ctx, (c[0] - s, c[1]), (c[0] + s, c[1]), lw)
@@ -1604,9 +1877,9 @@ class Renderer:
         elif st == 'Minus':
             minus(hs)
         elif st == 'CirclePlus':
-            circle(hs); plus(hs * 0.6)
+            circle(hs); plus(hs * 0.56)
         elif st == 'CircleMinus':
-            circle(hs); minus(hs * 0.6)
+            circle(hs); minus(hs * 0.56)
         elif st in ('Radical', 'Electron'):
             circle(max(hs * 0.45, lw), True)
         elif st == 'LonePair':
@@ -1735,7 +2008,7 @@ def record_unit_python(doc, unit):
 
 
 def write_python(recorded, out_path, fmt, margin=2.0, title=None):
-    """Writes a recorded unit as pdf / png (PNG_DPI, transparent) / eps."""
+    """Writes a recorded unit as pdf / png (PNG_DPI, transparent) / eps / svg."""
     import cairo
     rec, (x, y, w, h) = recorded
     W, H = w + 2 * margin, h + 2 * margin
@@ -1752,7 +2025,9 @@ def write_python(recorded, out_path, fmt, margin=2.0, title=None):
         img.finish()
         png_set_dpi(out_path, PNG_DPI)
         return _is_png(out_path)
-    if fmt == 'eps':
+    if fmt == 'svg':
+        surf = cairo.SVGSurface(out_path, W, H)
+    elif fmt == 'eps':
         surf = cairo.PSSurface(out_path, W, H)
         surf.set_eps(True)
         try:
@@ -1771,6 +2046,10 @@ def write_python(recorded, out_path, fmt, margin=2.0, title=None):
     c2.set_source_surface(rec, -x + margin, -y + margin)
     c2.paint()
     surf.finish()
+    if fmt == 'svg':
+        return svg_finish(out_path)
+    if fmt == 'eps':
+        eps_set_page(out_path, W, H)
     return True
 
 
@@ -1780,16 +2059,16 @@ def write_python(recorded, out_path, fmt, margin=2.0, title=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description='ChemDraw CDXML -> one PDF / PNG / EPS file per structure / group')
+        description='ChemDraw CDXML -> one PDF / PNG / EPS / SVG file per structure / group')
     ap.add_argument('input', nargs='?', help='input .cdxml file')
     ap.add_argument('--diag', action='store_true', help='check the environment (pycairo, ChemDraw COM, ...)')
     ap.add_argument('--progid', help='ChemDraw COM ProgID to use (see --diag)')
-    ap.add_argument('-f', '--format', choices=['pdf', 'png', 'eps', 'all'], default='pdf',
+    ap.add_argument('-f', '--format', choices=['pdf', 'png', 'eps', 'svg', 'all'], default='pdf',
                     help='output format: pdf (default), png (%d dpi, transparent background), '
-                         'eps, or all three. Every format goes into its own '
+                         'eps, svg, or all four. Every format goes into its own '
                          '<file name>_<format> folder' % PNG_DPI)
     ap.add_argument('-o', '--outdir',
-                    help='folder in which the <file name>_pdf / _png / _eps folders are created '
+                    help='folder in which the <file name>_pdf / _png / _eps / _svg folders are created '
                          '(default: the folder of the input file)')
     ap.add_argument('--backend', choices=['auto', 'chemdraw', 'python'], default='auto',
                     help='auto: ChemDraw if available, otherwise python (default)')
@@ -1859,40 +2138,46 @@ def main(argv=None):
             write_unit_cdxml(root, u, cdx_path)
             done = {}   # format -> how it was made
 
-            # 1) ChemDraw: PDF first (also the source of the PNG and, if needed, of the EPS)
+            # 1) ChemDraw: PDF first (also the source of the PNG, the SVG and the EPS)
             if cd is not None:
                 pdf_path = paths.get('pdf') or os.path.join(work_dir, name + '.pdf')
-                how = None
 
                 def make_pdf():
                     h = cd.to_pdf(cdx_path, pdf_path)
-                    if h and not args.no_crop:
+                    if h == 'chemdraw-emf-inkscape':
+                        fit_pdf_to_drawing(pdf_path, args.margin, cd.emf_scale(root, work_dir))
+                    elif h and not args.no_crop:
                         crop_pdf_to_ink(pdf_path, args.margin)
                     if h is None:
                         print('  ! %s: ChemDraw could not save it as PDF:\n      %s'
                               % (name, '\n      '.join(cd.errors)))
                     return h
 
-                if 'pdf' in formats or 'png' in formats:
-                    how = make_pdf()
-                    if how and 'pdf' in formats:
-                        done['pdf'] = how
-                    if how and 'png' in formats:
-                        try:
-                            if pdf_to_png(pdf_path, paths['png']):
-                                done['png'] = how + '+pdfium'
-                        except Exception as ex:
-                            print('  ! %s: PDF -> PNG failed (pip install pypdfium2 pillow): %s'
-                                  % (name, ex))
+                how = make_pdf()
+                if how and 'pdf' in formats:
+                    done['pdf'] = how
+                if how and 'png' in formats:
+                    try:
+                        if pdf_to_png(pdf_path, paths['png']):
+                            done['png'] = how + '+pdfium'
+                    except Exception as ex:
+                        print('  ! %s: PDF -> PNG failed (pip install pypdfium2 pillow): %s'
+                              % (name, ex))
+                if how and 'svg' in formats:
+                    sh = cd.to_svg(pdf_path, paths['svg'])
+                    if sh:
+                        done['svg'] = how + '+' + sh
+                    else:
+                        print('  ! %s: PDF -> SVG failed:\n      %s'
+                              % (name, '\n      '.join(cd.errors)))
                 if 'eps' in formats:
                     eh = cd.to_eps(cdx_path, paths['eps'], pdf_path if how else None)
-                    if eh is None and 'pdf' not in formats and 'png' not in formats:
-                        # EPS only, and ChemDraw cannot save EPS directly -> via its PDF
-                        how = make_pdf()
-                        if how:
-                            eh = cd.to_eps(cdx_path, paths['eps'], pdf_path)
-                    if eh:
+                    if eh == 'chemdraw-eps':
                         done['eps'] = eh
+                        print('  ! %s: this EPS was saved by ChemDraw itself, check its fonts '
+                              '(e.g. Roboto -> Times):\n      %s' % (name, '\n      '.join(cd.errors)))
+                    elif eh:
+                        done['eps'] = how + '+' + eh
                     else:
                         print('  ! %s: ChemDraw could not save it as EPS:\n      %s'
                               % (name, '\n      '.join(cd.errors)))
